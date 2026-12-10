@@ -60,6 +60,11 @@ app.get('/api/mensagens', token, (req, res) => {
     res.json(r);
   } catch (e) { res.status(400).json({ erro: e.message }); }
 });
+app.post('/api/transcrever', token, async (req, res) => {
+  const b = req.body || {};
+  try { res.json(await mensagens.transcreverAudios({ ids: Array.isArray(b.ids) ? b.ids.slice(0, 10) : [b.id].filter(Boolean), conversa: b.conversa })); }
+  catch (e) { res.status(400).json({ erro: e.message }); }
+});
 app.post('/api/enviar', token, async (req, res) => {
   const b = req.body || {};
   try {

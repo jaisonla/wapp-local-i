@@ -131,6 +131,7 @@ Ferramentas disponíveis:
 | `enviar_arquivo` | Envia arquivo pequeno (até ~30 KB) em base64 |
 | `enviar_arquivo_url` | Envia arquivo grande a partir de um link (GitHub), até 64 MB |
 | `ler_mensagens` | Lê as mensagens de uma conversa ou grupo, ou de todas, com período e busca (veja a seção 7.1) |
+| `transcrever_audio` | Transcreve áudios pelo id, só quando o Claude precisa (veja a seção 7.2) |
 
 O Claude é instruído a chamar `conferir_destino` antes de cada envio e a mostrar nome e número para você confirmar.
 
@@ -193,6 +194,20 @@ Como pedir ao Claude: *"lê as mensagens do grupo Obra Centro de hoje"*, *"o que
 Se o nome servir para mais de uma conversa, nada é lido e voltam os candidatos, como na conferência do destino.
 O `status_whatsapp` mostra desde que dia há mensagens guardadas.
 
+### 7.2 Transcrever áudios quando precisar
+
+Os áudios aparecem no `ler_mensagens` só com a duração e `podeTranscrever`. Quando o Claude precisa saber o que foi dito,
+chama `transcrever_audio` com o id: o robô baixa aquele áudio do WhatsApp, manda para a Groq (a mesma `GROQ_API_KEY` do
+controle de gastos) e devolve o texto. Só o áudio pedido sai do aparelho.
+
+- A transcrição fica guardada e passa a aparecer no `ler_mensagens` (campo `transcricao`). Pedir de novo não gasta outra chamada.
+- Áudios do grupo de gastos já transcritos são reaproveitados.
+- Só funciona para áudios que chegaram depois desta versão: é quando o robô passa a guardar o endereço e a chave do arquivo.
+- Se o WhatsApp já apagou o arquivo do servidor, o robô pede ao celular de quem mandou para reenviar; se não der, avisa.
+- Limite: `AUDIO_MAX_SEG_LEITURA` (padrão 900 s, 15 min).
+
+Como pedir ao Claude: *"o que a Maria falou nos áudios de hoje?"*.
+
 ## 8. Enviar arquivos grandes (PDF, planilhas, fotos)
 
 Pelo conector, o Claude só consegue mandar arquivos pequenos (até uns 30 KB) dentro do pedido.
@@ -232,7 +247,8 @@ Invoke-RestMethod https://web.seudominio.com.br/api/enviar -Method Post -Headers
 Campos de `/api/enviar`: `para`, `texto`, e para arquivo `arquivo_base64` **ou** `arquivo_url`, `nome_arquivo`, `legenda`, `mimetype`.
 
 Outras rotas: `GET /api/conversas?tipo=grupo&limite=50`, `GET /api/buscar?q=maria`, `GET /api/conferir?para=obra centro`,
-`GET /api/mensagens?conversa=maria&desde=2026-12-10&limite=50` (mesmos parâmetros de `ler_mensagens`).
+`GET /api/mensagens?conversa=maria&desde=2026-12-10&limite=50` (mesmos parâmetros de `ler_mensagens`),
+`POST /api/transcrever` com `{"ids":["ID_DO_AUDIO"]}`.
 
 ## Ajustes no `.env`
 
@@ -251,6 +267,7 @@ Outras rotas: `GET /api/conversas?tipo=grupo&limite=50`, `GET /api/buscar?q=mari
 | `MENSAGENS_GUARDAR` | sim | Guarda as mensagens de todas as conversas para o Claude ler; `nao` desliga |
 | `MENSAGENS_DIAS` | 30 | Por quantos dias as mensagens ficam guardadas |
 | `MENSAGENS_IGNORAR` | vazio | Conversas que não são guardadas (números, ids ou nomes, separados por vírgula) |
+| `AUDIO_MAX_SEG_LEITURA` | 900 | Duração máxima de um áudio para o `transcrever_audio` |
 
 Depois de editar: `pm2 restart whatsapp`.
 

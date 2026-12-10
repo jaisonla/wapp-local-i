@@ -35,7 +35,9 @@ export const config = {
   // Registro das mensagens de todas as conversas, para o Claude ler (ler_mensagens)
   mensagensGuardar: !/^(0|false|nao|não)$/i.test(process.env.MENSAGENS_GUARDAR || 'sim'),
   mensagensDias: Math.max(1, num(process.env.MENSAGENS_DIAS, 30)),
-  mensagensIgnorar: lista(process.env.MENSAGENS_IGNORAR)
+  mensagensIgnorar: lista(process.env.MENSAGENS_IGNORAR),
+  // Áudios maiores que isto (segundos) não são transcritos pelo transcrever_audio
+  audioMaxSegLeitura: num(process.env.AUDIO_MAX_SEG_LEITURA, 900)
 };
 
 /** "5569999990000=Jaison, 5569988887777=Simone" → Map(chave do número → nome). Ignora o nono dígito. */
