@@ -4,14 +4,18 @@
    de Porto Velho. Fotos, áudios e documentos não são baixados: fica só o tipo, a legenda e o nome.
    Arquivos com mais de MENSAGENS_DIAS dias são apagados sozinhos.
 
+   Dos áudios fica também o necessário para baixar de novo (endereço e chave do arquivo no WhatsApp),
+   para o Claude pedir a transcrição de um áudio específico (transcrever_audio) só quando precisar.
+
    Pensado para rodar num celular antigo: só texto, gravação em lote e leitura dia a dia,
    do mais recente para o mais antigo, parando quando já tem o que foi pedido. */
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizeMessageContent, getContentType } from 'baileys';
+import { normalizeMessageContent, getContentType, downloadMediaMessage } from 'baileys';
 import { config } from './config.js';
 import * as agenda from './agenda.js';
 import { foiEnviadaPeloScript } from './enviadas.js';
+import { transcrever, transcricaoGastos } from './gastos.js';
 
 const FUSO = 'America/Porto_Velho';
 const OFFSET = '-04:00';                          // Porto Velho não tem horário de verão
@@ -111,6 +115,32 @@ function extrair(m) {
   }
 }
 
+/* ---------- áudio: o que é preciso para baixar de novo ---------- */
+const b64 = v => !v ? undefined : (typeof v === 'string' ? v : Buffer.from(v).toString('base64'));
+const deB64 = v => v ? Buffer.from(v, 'base64') : undefined;
+
+function midiaDoAudio(m) {
+  const a = normalizeMessageContent(m.message)?.audioMessage;
+  if (!a || !a.mediaKey || !(a.directPath || a.url)) return null;
+  const k = m.key || {};
+  return {
+    jid: k.remoteJid, fromMe: !!k.fromMe, participant: k.participant || undefined,
+    url: a.url || undefined, directPath: a.directPath || undefined, mediaKey: b64(a.mediaKey),
+    fileEncSha256: b64(a.fileEncSha256), fileSha256: b64(a.fileSha256),
+    fileLength: a.fileLength ? Number(a.fileLength?.low ?? a.fileLength) : undefined,
+    mimetype: a.mimetype || 'audio/ogg; codecs=opus', ptt: a.ptt || undefined
+  };
+}
+
+function mensagemDoAudio(id, md) {
+  return {
+    key: { remoteJid: md.jid, id, fromMe: md.fromMe, ...(md.participant ? { participant: md.participant } : {}) },
+    message: { audioMessage: { url: md.url, directPath: md.directPath, mediaKey: deB64(md.mediaKey),
+      fileEncSha256: deB64(md.fileEncSha256), fileSha256: deB64(md.fileSha256), fileLength: md.fileLength,
+      mimetype: md.mimetype, ptt: md.ptt } }
+  };
+}
+
 /* ---------- gravação ---------- */
 const vistos = new Set();
 const ordemVistos = [];
@@ -146,6 +176,7 @@ function montar(m, sock) {
   if (!marcarVisto(chat + '|' + k.id)) return null;
   const reg = { id: k.id, chat, ts, ...autorDe(m, sock), ...(k.fromMe ? { deMim: true } : {}),
     ...(k.fromMe && foiEnviadaPeloScript(k.id) ? { peloRobo: true } : {}), ...conteudo };
+  if (reg.tipo === 'audio') { const midia = midiaDoAudio(m); if (midia) reg.midia = midia; }
   for (const c of Object.keys(reg)) if (reg[c] === undefined || reg[c] === null || reg[c] === '') delete reg[c];
   return reg;
 }
@@ -259,6 +290,7 @@ export function lerMensagens({ conversa, desde, ate, horas, busca, limite = 50 }
     for (const x of (mods.get(r.id) || []).sort((a, b) => a.ts - b.ts)) {
       if (x.tipo === 'edicao') { r.textoOriginal ??= r.texto; r.texto = x.texto; r.editada = true; }
       else if (x.tipo === 'apagada') r.apagada = true;
+      else if (x.tipo === 'transcricao') r.transcricao = x.texto;
       else if (x.tipo === 'reacao') {
         r.reacoes = (r.reacoes || []).filter(y => y.autor !== x.autor);
         if (x.texto) r.reacoes.push({ autor: x.autor, emoji: x.texto });
@@ -279,10 +311,85 @@ export function lerMensagens({ conversa, desde, ate, horas, busca, limite = 50 }
     guardadasDesde: diasGuardados()[0] || null,
     total, devolvidas: lista.length, maisAntigasNaoDevolvidas: total > lista.length || (!q && diasLidos < dias.length),
     mensagens: lista.map(r => {
-      const { chat, ts, alvo: _, ...resto } = r;
+      const { chat, ts, alvo: _, midia, ...resto } = r;
+      if (resto.tipo === 'audio' && !resto.transcricao && midia && !resto.apagada) resto.podeTranscrever = true;
       return { ...(alvo ? {} : { conversa: nomeConversa(chat), conversaId: chat }), quando: horaLocal(ts * 1000), ...resto };
     })
   };
+}
+
+/* ---------- transcrição sob demanda ---------- */
+let sockAtual = null;
+let filaTranscricao = Promise.resolve();
+
+/** Acha os registros de áudio pelos ids, com a transcrição já feita, se houver. */
+function acharAudios(ids, idsAlvo) {
+  const faltam = new Set(ids), achados = new Map(), feitas = new Map();
+  for (const dia of diasGuardados().reverse()) {
+    let linhas = [];
+    try { linhas = fs.readFileSync(arquivoDoDia(dia), 'utf8').split('\n'); } catch { continue; }
+    for (const l of linhas) {
+      if (!l || !ids.some(id => l.includes(id))) continue;
+      let r; try { r = JSON.parse(l); } catch { continue; }
+      const chat = idConversa(r.chat);
+      if (idsAlvo && !idsAlvo.has(chat) && !idsAlvo.has(r.chat)) continue;
+      if (r.tipo === 'transcricao' && ids.includes(r.alvo)) feitas.set(r.alvo, r.texto);
+      else if (!r.alvo && faltam.has(r.id)) { achados.set(r.id, { ...r, chat }); faltam.delete(r.id); }
+    }
+    if (!faltam.size) break;
+  }
+  return { achados, feitas };
+}
+
+async function transcreverUm(id, r, feita) {
+  const base = { id, quando: horaLocal(r.ts * 1000), autor: r.autor, conversa: agenda.nomeDe(agenda.porId(r.chat)) || r.chat, duracaoSeg: r.duracaoSeg };
+  if (r.tipo !== 'audio') return { ...base, erro: `A mensagem é do tipo "${r.tipo}", não é áudio.` };
+  if (feita) return { ...base, transcricao: feita, fonte: 'já transcrito antes' };
+  const doGrupo = transcricaoGastos(id);
+  if (doGrupo) return { ...base, transcricao: doGrupo, fonte: 'grupo de gastos' };
+  if (!r.midia) return { ...base, erro: 'Este áudio chegou antes da versão que guarda o necessário para baixar de novo. Só os áudios novos podem ser transcritos.' };
+  if (r.duracaoSeg && r.duracaoSeg > config.audioMaxSegLeitura) return { ...base, erro: `Áudio com ${r.duracaoSeg} s, acima do limite de ${config.audioMaxSegLeitura} s (AUDIO_MAX_SEG_LEITURA).` };
+  if (!config.groqKey) return { ...base, erro: 'GROQ_API_KEY não está configurada no .env do robô.' };
+  if (!sockAtual) return { ...base, erro: 'O WhatsApp do robô ainda não conectou. Tente de novo em instantes.' };
+  try {
+    const msg = mensagemDoAudio(id, r.midia);
+    const buffer = await downloadMediaMessage(msg, 'buffer', {}, { reuploadRequest: sockAtual.updateMediaMessage, logger: console });
+    const texto = await transcrever(buffer, r.midia.mimetype, 'Conversa de WhatsApp em português do Brasil.');
+    if (!texto) return { ...base, erro: 'A transcrição voltou vazia (áudio sem fala?).' };
+    const linha = { id: 'transcricao:' + id, alvo: id, chat: r.chat, ts: Math.round(Date.now() / 1000), tipo: 'transcricao', texto: corta(texto) };
+    fs.appendFileSync(arquivoDoDia(diaLocal(Date.now())), JSON.stringify(linha) + '\n');
+    return { ...base, transcricao: linha.texto, fonte: 'transcrito agora' };
+  } catch (e) {
+    const s = e?.output?.statusCode || e?.status;
+    return { ...base, erro: (s === 404 || s === 410) ? 'O WhatsApp não tem mais este áudio para baixar (apagado ou antigo demais).' : 'Não consegui baixar ou transcrever: ' + (e.message || e) };
+  }
+}
+
+/**
+ * Transcreve áudios pelo id (os ids que ler_mensagens devolve), um por vez, pela Groq.
+ * Guarda o texto para que ler_mensagens já traga a transcrição nas próximas leituras.
+ */
+export function transcreverAudios({ ids, conversa } = {}) {
+  if (!ativo()) return Promise.resolve({ erro: 'O registro de mensagens está desligado (MENSAGENS_GUARDAR=nao no .env).' });
+  ids = [...new Set((ids || []).map(String).map(s => s.trim()).filter(Boolean))];
+  if (!ids.length) return Promise.resolve({ erro: 'Informe os ids dos áudios (campo id do ler_mensagens).' });
+  let idsAlvo = null;
+  if (conversa) {
+    const c = resolverConversa(conversa);
+    if (!c.resolvido) return Promise.resolve(c);
+    idsAlvo = new Set([c.conversa.id, agenda.porId(c.conversa.id)?.lid].filter(Boolean));
+  }
+  const tarefa = filaTranscricao.then(async () => {
+    const { achados, feitas } = acharAudios(ids, idsAlvo);
+    const audios = [];
+    for (const id of ids) {
+      const r = achados.get(id);
+      audios.push(r ? await transcreverUm(id, r, feitas.get(id)) : { id, erro: 'Mensagem não encontrada nas mensagens guardadas' + (conversa ? ' desta conversa.' : '.') });
+    }
+    return { audios };
+  });
+  filaTranscricao = tarefa.catch(() => {});
+  return tarefa;
 }
 
 export const contagem = () => ({ ativo: ativo(), dias: diasGuardados().length, desde: diasGuardados()[0] || null });
@@ -290,6 +397,7 @@ export const contagem = () => ({ ativo: ativo(), dias: diasGuardados().length, d
 /* ---------- ligação com o socket ---------- */
 export function ouvir(sock) {
   if (!ativo()) return;
+  sockAtual = sock;
   sock.ev.on('messages.upsert', ({ messages = [] }) => registrarLote(messages, sock));
   sock.ev.on('messaging-history.set', ({ messages = [] }) => {
     const n = registrarLote(messages, sock);

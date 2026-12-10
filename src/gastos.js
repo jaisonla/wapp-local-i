@@ -64,6 +64,18 @@ export function lerMensagens({ desde, limite = 200 } = {}) {
   };
 }
 
+/** Transcrição já feita de um áudio do grupo de gastos, pelo id da mensagem (ou null). */
+export function transcricaoGastos(id) {
+  if (!id) return null;
+  try {
+    for (const l of fs.readFileSync(ARQ, 'utf8').split('\n')) {
+      if (!l || !l.includes(id)) continue;
+      try { const r = JSON.parse(l); if (r.id === id && r.transcricao) return r.transcricao; } catch {}
+    }
+  } catch {}
+  return null;
+}
+
 /** Marca como lidas todas as mensagens até `ateSeq`. */
 export function confirmarLeitura(ateSeq) {
   const n = Math.floor(Number(ateSeq));
@@ -121,7 +133,7 @@ function extrair(m) {
 /* ---------- transcrição ---------- */
 const espera = ms => new Promise(r => setTimeout(r, ms));
 
-export async function transcrever(buffer, mimetype) {
+export async function transcrever(buffer, mimetype, prompt = 'Gastos da casa em reais: mercado, gasolina, farmácia, pix, cartão de crédito, débito, boleto.') {
   if (!config.groqKey) throw new Error('GROQ_API_KEY não configurada');
   let ultimoErro;
   for (const atraso of [0, 2000, 6000]) {
@@ -133,7 +145,7 @@ export async function transcrever(buffer, mimetype) {
       fd.append('language', 'pt');
       fd.append('temperature', '0');
       fd.append('response_format', 'json');
-      fd.append('prompt', 'Gastos da casa em reais: mercado, gasolina, farmácia, pix, cartão de crédito, débito, boleto.');
+      if (prompt) fd.append('prompt', prompt);
       const r = await fetch(URL_GROQ, { method: 'POST', headers: { Authorization: `Bearer ${config.groqKey}` }, body: fd, signal: AbortSignal.timeout(30000) });
       if (r.ok) return String((await r.json()).text || '').trim();
       const corpo = (await r.text()).slice(0, 200);
