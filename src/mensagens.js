@@ -1,0 +1,305 @@
+/* Registro das mensagens de todas as conversas e grupos do robô, para o Claude poder ler.
+   Cada mensagem (texto, legenda de foto ou vídeo, nome de documento, localização, enquete, reação,
+   edição, apagada) vira uma linha em dados/mensagens/AAAA-MM-DD.jsonl, um arquivo por dia no fuso
+   de Porto Velho. Fotos, áudios e documentos não são baixados: fica só o tipo, a legenda e o nome.
+   Arquivos com mais de MENSAGENS_DIAS dias são apagados sozinhos.
+
+   Pensado para rodar num celular antigo: só texto, gravação em lote e leitura dia a dia,
+   do mais recente para o mais antigo, parando quando já tem o que foi pedido. */
+import fs from 'node:fs';
+import path from 'node:path';
+import { normalizeMessageContent, getContentType } from 'baileys';
+import { config } from './config.js';
+import * as agenda from './agenda.js';
+import { foiEnviadaPeloScript } from './enviadas.js';
+
+const FUSO = 'America/Porto_Velho';
+const OFFSET = '-04:00';                          // Porto Velho não tem horário de verão
+const MAX_TEXTO = 4000;
+const PASTA = path.join(process.env.PASTA_DADOS || 'dados', 'mensagens');
+
+export const ativo = () => config.mensagensGuardar;
+if (ativo()) fs.mkdirSync(PASTA, { recursive: true });
+
+/* ---------- datas ---------- */
+const diaLocal = ms => new Date(ms).toLocaleDateString('en-CA', { timeZone: FUSO });
+const horaLocal = ms => new Date(ms).toLocaleString('sv-SE', { timeZone: FUSO }).slice(0, 16);
+const segundos = v => { const n = Number(v?.low ?? v ?? 0); return n > 1e12 ? Math.round(n / 1000) : n; };
+const arquivoDoDia = dia => path.join(PASTA, dia + '.jsonl');
+
+/** "2026-12-10" (dia inteiro no horário de Porto Velho) ou data e hora ISO → milissegundos. */
+function lerData(v, fimDoDia = false) {
+  if (v === undefined || v === null || v === '') return null;
+  const s = String(v).trim();
+  const ms = /^\d{4}-\d{2}-\d{2}$/.test(s)
+    ? Date.parse(`${s}T${fimDoDia ? '23:59:59.999' : '00:00:00'}${OFFSET}`)
+    : Date.parse(/[zZ]|[+-]\d{2}:?\d{2}$/.test(s) ? s : s + OFFSET);
+  if (!Number.isFinite(ms)) throw new Error(`Data inválida: "${s}". Use AAAA-MM-DD ou AAAA-MM-DDTHH:MM.`);
+  return ms;
+}
+
+/* ---------- conversa e autor ---------- */
+const numeroLimpo = jid => jid && jid.endsWith('@s.whatsapp.net') ? jid.split('@')[0].split(':')[0] : null;
+const ignorar = id => !id || id === 'status@broadcast' || id.endsWith('@newsletter') || id.endsWith('@broadcast');
+
+function idConversa(id) {
+  if (!id) return id;
+  const limpo = id.includes(':') && !id.endsWith('@g.us') ? id.replace(/:\d+@/, '@') : id;
+  return agenda.porId(limpo)?.id || limpo;
+}
+
+function ignorada(id) {
+  if (!config.mensagensIgnorar.length) return false;
+  const r = agenda.porId(id), num = r?.numero || numeroLimpo(id);
+  const nome = String(agenda.nomeDe(r) || '').toLowerCase();
+  return config.mensagensIgnorar.some(x => x === id || (num && x.replace(/\D/g, '') === num) || (nome && x.toLowerCase() === nome));
+}
+
+function autorDe(m, sock) {
+  const k = m.key || {};
+  if (k.fromMe) return { autor: 'Robô (eu)', numero: numeroLimpo((sock?.user?.id || '').replace(/:\d+@/, '@')) || config.numeroRobo || null };
+  const grupo = (k.remoteJid || '').endsWith('@g.us');
+  const candidatos = grupo ? [k.participantAlt, k.participant, m.participant] : [k.remoteJidAlt, k.remoteJid];
+  let numero = null;
+  for (const c of candidatos.filter(Boolean)) { numero = numeroLimpo(c) || agenda.porId(c)?.numero || null; if (numero) break; }
+  const r = numero ? agenda.porNumero(numero) : null;
+  const nome = (r && (agenda.nomeManual(numero) || r.nomeAgenda)) || m.pushName || (r && agenda.nomeDe(r)) || (numero ? '+' + numero : 'Desconhecido');
+  return { autor: nome, numero };
+}
+
+/* ---------- conteúdo ---------- */
+const corta = s => { s = String(s || ''); return s.length > MAX_TEXTO ? s.slice(0, MAX_TEXTO) + '…' : s; };
+
+function extrair(m) {
+  const c = normalizeMessageContent(m.message);
+  if (!c) return null;
+  const tipo = getContentType(c);
+  if (!tipo) return null;
+  const v = c[tipo] || {};
+  const respondendo = v.contextInfo?.stanzaId || null;
+  const r = (t, extra = {}) => ({ tipo: t, respondendo, ...extra });
+  switch (tipo) {
+    case 'conversation': return r('texto', { texto: corta(c.conversation) });
+    case 'extendedTextMessage': return r('texto', { texto: corta(v.text) });
+    case 'imageMessage': return r('imagem', { texto: corta(v.caption) });
+    case 'videoMessage': return r(v.gifPlayback ? 'gif' : 'video', { texto: corta(v.caption), duracaoSeg: v.seconds || undefined });
+    case 'audioMessage': return r('audio', { duracaoSeg: v.seconds || undefined });
+    case 'documentMessage': return r('documento', { texto: corta(v.caption), arquivo: v.fileName || undefined });
+    case 'documentWithCaptionMessage': return extrair({ message: v.message });
+    case 'stickerMessage': return r('figurinha');
+    case 'locationMessage': case 'liveLocationMessage':
+      return r('localizacao', { texto: corta([v.name, v.address].filter(Boolean).join(' – ')), lat: v.degreesLatitude, lon: v.degreesLongitude });
+    case 'contactMessage': return r('contato', { texto: corta(v.displayName) });
+    case 'contactsArrayMessage': return r('contato', { texto: corta((v.contacts || []).map(x => x.displayName).join(', ')) });
+    case 'pollCreationMessage': case 'pollCreationMessageV2': case 'pollCreationMessageV3':
+      return r('enquete', { texto: corta(`${v.name}: ${(v.options || []).map(o => o.optionName).join(' / ')}`) });
+    case 'eventMessage': return r('evento', { texto: corta([v.name, v.description].filter(Boolean).join(' – ')) });
+    case 'buttonsResponseMessage': return r('texto', { texto: corta(v.selectedDisplayText) });
+    case 'listResponseMessage': return r('texto', { texto: corta(v.title) });
+    case 'templateButtonReplyMessage': return r('texto', { texto: corta(v.selectedDisplayText) });
+    case 'reactionMessage': return { tipo: 'reacao', alvo: v.key?.id || null, texto: v.text || '' };
+    case 'protocolMessage': {
+      if (v.editedMessage) {
+        const e = normalizeMessageContent(v.editedMessage);
+        const t = e?.conversation || e?.extendedTextMessage?.text || e?.imageMessage?.caption || e?.videoMessage?.caption || '';
+        return { tipo: 'edicao', alvo: v.key?.id || null, texto: corta(t) };
+      }
+      if (v.type === 0) return { tipo: 'apagada', alvo: v.key?.id || null };
+      return null;
+    }
+    default: return null;   // chaves de criptografia, avisos do sistema etc.
+  }
+}
+
+/* ---------- gravação ---------- */
+const vistos = new Set();
+const ordemVistos = [];
+function marcarVisto(id) {
+  if (vistos.has(id)) return false;
+  vistos.add(id); ordemVistos.push(id);
+  while (ordemVistos.length > 20000) vistos.delete(ordemVistos.shift());
+  return true;
+}
+
+(function carregarVistos() {
+  if (!ativo()) return;
+  const hoje = Date.now();
+  for (const dia of [diaLocal(hoje - 86400000), diaLocal(hoje)]) {
+    try {
+      for (const l of fs.readFileSync(arquivoDoDia(dia), 'utf8').split('\n')) {
+        if (!l) continue;
+        try { const r = JSON.parse(l); if (r.id) marcarVisto(r.chat + '|' + r.id); } catch {}
+      }
+    } catch {}
+  }
+})();
+
+function montar(m, sock) {
+  const k = m.key || {};
+  if (!k.id || ignorar(k.remoteJid)) return null;
+  const chat = idConversa(k.remoteJid);
+  if (ignorar(chat) || ignorada(chat)) return null;
+  const conteudo = extrair(m);
+  if (!conteudo) return null;
+  const ts = segundos(m.messageTimestamp) || Math.round(Date.now() / 1000);
+  if (Date.now() / 1000 - ts > config.mensagensDias * 86400) return null;
+  if (!marcarVisto(chat + '|' + k.id)) return null;
+  const reg = { id: k.id, chat, ts, ...autorDe(m, sock), ...(k.fromMe ? { deMim: true } : {}),
+    ...(k.fromMe && foiEnviadaPeloScript(k.id) ? { peloRobo: true } : {}), ...conteudo };
+  for (const c of Object.keys(reg)) if (reg[c] === undefined || reg[c] === null || reg[c] === '') delete reg[c];
+  return reg;
+}
+
+/** Grava um lote de mensagens do Baileys (messages.upsert ou sincronização inicial). Devolve quantas entraram. */
+export function registrarLote(messages = [], sock) {
+  const porDia = new Map();
+  for (const m of messages) {
+    try {
+      const reg = montar(m, sock);
+      if (!reg) continue;
+      const dia = diaLocal(reg.ts * 1000);
+      if (!porDia.has(dia)) porDia.set(dia, []);
+      porDia.get(dia).push(JSON.stringify(reg));
+    } catch (e) { console.error('[mensagens] mensagem ignorada:', e.message); }
+  }
+  let n = 0;
+  for (const [dia, linhas] of porDia) {
+    try { fs.appendFileSync(arquivoDoDia(dia), linhas.join('\n') + '\n'); n += linhas.length; }
+    catch (e) { console.error('[mensagens] falha ao gravar:', e.message); }
+  }
+  return n;
+}
+
+/** Apaga os arquivos de dias mais antigos que MENSAGENS_DIAS. */
+export function limpar() {
+  if (!ativo()) return 0;
+  const corte = diaLocal(Date.now() - config.mensagensDias * 86400000);
+  let n = 0;
+  for (const f of diasGuardados()) if (f < corte) { try { fs.unlinkSync(arquivoDoDia(f)); n++; } catch {} }
+  return n;
+}
+
+function diasGuardados() {
+  try { return fs.readdirSync(PASTA).filter(f => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f)).map(f => f.slice(0, 10)).sort(); }
+  catch { return []; }
+}
+
+/* ---------- leitura ---------- */
+/** Acha a conversa pedida sem precisar de conexão: id, número ou nome. */
+export function resolverConversa(termo) {
+  const p = String(termo || '').trim();
+  if (!p) return { resolvido: false, erro: 'Informe a conversa: nome, número com DDD ou id.' };
+  if (/@(g\.us|s\.whatsapp\.net|lid)$/.test(p)) {
+    const r = agenda.porId(p);
+    return { resolvido: true, conversa: r ? agenda.resumo(r) : { nome: p, tipo: p.endsWith('@g.us') ? 'grupo' : 'pessoa', id: p } };
+  }
+  const d = p.replace(/\D/g, '');
+  if (/^[\d\s+().-]+$/.test(p)) {
+    if (d.length < 8) return { resolvido: false, erro: `Número incompleto (${d.length} dígitos). Informe DDD + número.`, candidatos: d.length >= 4 ? agenda.buscar(d, { tipo: 'pessoa' }) : [] };
+    const r = agenda.porNumero(d.length <= 11 ? '55' + d : d);
+    if (r) return { resolvido: true, conversa: agenda.resumo(r) };
+    const c = agenda.buscar(d, { tipo: 'pessoa', limite: 6 });
+    return c.length === 1 ? { resolvido: true, conversa: c[0] } : { resolvido: false, erro: `Nenhuma conversa com o número ${p}.`, candidatos: c };
+  }
+  const c = agenda.buscar(p, { limite: 6 });
+  if (!c.length) return { resolvido: false, erro: `Nenhuma conversa ou grupo encontrado para "${p}".`, candidatos: [] };
+  const exatos = c.filter(x => x.semelhanca === 1);
+  const fortes = c.filter(x => x.semelhanca >= 0.92);
+  const unico = exatos.length === 1 ? exatos[0] : (!exatos.length && fortes.length === 1 && c.filter(x => x.semelhanca >= 0.75).length === 1 ? fortes[0] : null);
+  if (!unico) return { resolvido: false, erro: `"${p}" não identifica uma única conversa. Escolha um dos candidatos e passe o id.`, candidatos: c };
+  return { resolvido: true, conversa: unico };
+}
+
+/**
+ * Lê mensagens guardadas, das mais recentes para as mais antigas, e devolve em ordem de conversa
+ * (mais antiga primeiro). Sem `conversa`, lê de todas as conversas.
+ */
+export function lerMensagens({ conversa, desde, ate, horas, busca, limite = 50 } = {}) {
+  if (!ativo()) return { erro: 'O registro de mensagens está desligado (MENSAGENS_GUARDAR=nao no .env).' };
+  let alvo = null;
+  if (conversa) {
+    const r = resolverConversa(conversa);
+    if (!r.resolvido) return r;
+    alvo = r.conversa;
+  }
+  let ini = lerData(desde), fim = lerData(ate, true);
+  if (horas) ini = Math.max(ini || 0, Date.now() - Number(horas) * 3600000);
+  if (!alvo && ini === null && fim === null) ini = Date.now() - 24 * 3600000;   // sem conversa: últimas 24 h
+  if (ini !== null && fim !== null && ini > fim) return { erro: '"desde" é depois de "ate".' };
+  const q = busca ? agenda.normalizar(busca) : null;
+  const idsAlvo = alvo ? new Set([alvo.id, agenda.porId(alvo.id)?.lid].filter(Boolean)) : null;
+
+  const dias = diasGuardados().filter(d => (ini === null || d >= diaLocal(ini)) && (fim === null || d <= diaLocal(fim))).reverse();
+  const base = [], mods = new Map(), ids = new Set();
+  let diasLidos = 0;
+  for (const dia of dias) {
+    diasLidos++;
+    let linhas = [];
+    try { linhas = fs.readFileSync(arquivoDoDia(dia), 'utf8').split('\n'); } catch { continue; }
+    const doDia = [];
+    for (const l of linhas) {
+      if (!l) continue;
+      let r; try { r = JSON.parse(l); } catch { continue; }
+      const chat = idConversa(r.chat);
+      if (idsAlvo && !idsAlvo.has(chat) && !idsAlvo.has(r.chat)) continue;
+      r.chat = chat;
+      if (r.alvo) { if (!mods.has(r.alvo)) mods.set(r.alvo, []); mods.get(r.alvo).push(r); continue; }
+      const ms = r.ts * 1000;
+      if ((ini !== null && ms < ini) || (fim !== null && ms > fim)) continue;
+      if (ids.has(chat + '|' + r.id)) continue;
+      ids.add(chat + '|' + r.id);
+      doDia.push(r);
+    }
+    base.push(...doDia.reverse());
+    if (!q && base.length >= limite) break;
+  }
+
+  // aplica edições, exclusões e reações
+  for (const r of base) {
+    for (const x of (mods.get(r.id) || []).sort((a, b) => a.ts - b.ts)) {
+      if (x.tipo === 'edicao') { r.textoOriginal ??= r.texto; r.texto = x.texto; r.editada = true; }
+      else if (x.tipo === 'apagada') r.apagada = true;
+      else if (x.tipo === 'reacao') {
+        r.reacoes = (r.reacoes || []).filter(y => y.autor !== x.autor);
+        if (x.texto) r.reacoes.push({ autor: x.autor, emoji: x.texto });
+        if (!r.reacoes.length) delete r.reacoes;
+      }
+    }
+  }
+
+  let lista = q ? base.filter(r => agenda.normalizar([r.texto, r.textoOriginal, r.arquivo, r.autor].join(' ')).includes(q)) : base;
+  const total = lista.length;
+  lista = lista.slice(0, limite).reverse();
+  const nomes = new Map();
+  const nomeConversa = id => { if (!nomes.has(id)) nomes.set(id, agenda.nomeDe(agenda.porId(id)) || id); return nomes.get(id); };
+
+  return {
+    conversa: alvo,
+    periodo: { desde: ini ? horaLocal(ini) : 'início do registro', ate: fim ? horaLocal(fim) : 'agora', fuso: FUSO },
+    guardadasDesde: diasGuardados()[0] || null,
+    total, devolvidas: lista.length, maisAntigasNaoDevolvidas: total > lista.length || (!q && diasLidos < dias.length),
+    mensagens: lista.map(r => {
+      const { chat, ts, alvo: _, ...resto } = r;
+      return { ...(alvo ? {} : { conversa: nomeConversa(chat), conversaId: chat }), quando: horaLocal(ts * 1000), ...resto };
+    })
+  };
+}
+
+export const contagem = () => ({ ativo: ativo(), dias: diasGuardados().length, desde: diasGuardados()[0] || null });
+
+/* ---------- ligação com o socket ---------- */
+export function ouvir(sock) {
+  if (!ativo()) return;
+  sock.ev.on('messages.upsert', ({ messages = [] }) => registrarLote(messages, sock));
+  sock.ev.on('messaging-history.set', ({ messages = [] }) => {
+    const n = registrarLote(messages, sock);
+    if (n) console.log(`[mensagens] sincronização: ${n} mensagens antigas guardadas`);
+  });
+}
+
+if (ativo()) {
+  const n = limpar();
+  if (n) console.log(`[mensagens] ${n} arquivos com mais de ${config.mensagensDias} dias apagados`);
+  setInterval(limpar, 6 * 3600000).unref();
+  console.log(`[mensagens] guardando mensagens de todas as conversas por ${config.mensagensDias} dias em ${PASTA}`);
+}

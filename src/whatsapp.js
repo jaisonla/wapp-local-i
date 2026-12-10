@@ -11,6 +11,7 @@ import { alertar } from './alerta.js';
 import * as agenda from './agenda.js';
 import { baixarArquivo } from './arquivos.js';
 import * as gastos from './gastos.js';
+import * as mensagens from './mensagens.js';
 import { registrarEnviada } from './enviadas.js';
 
 agenda.carregar();
@@ -54,6 +55,7 @@ export async function iniciar() {
 
     sock.ev.on('creds.update', saveCreds);
     agenda.ouvir(sock);
+    mensagens.ouvir(sock);
     gastos.ouvir(sock, { enviar });
     sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
       if (qr) {

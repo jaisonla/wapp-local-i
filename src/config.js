@@ -31,7 +31,11 @@ export const config = {
   groqModelo: process.env.GROQ_MODELO || 'whisper-large-v3-turbo',
   audioMaxSeg: num(process.env.AUDIO_MAX_SEG, 120),
   gastosResponder: !/^(0|false|nao|não)$/i.test(process.env.GASTOS_RESPONDER || 'sim'),
-  pessoasGastos: pessoas(process.env.PESSOAS_GASTOS)
+  pessoasGastos: pessoas(process.env.PESSOAS_GASTOS),
+  // Registro das mensagens de todas as conversas, para o Claude ler (ler_mensagens)
+  mensagensGuardar: !/^(0|false|nao|não)$/i.test(process.env.MENSAGENS_GUARDAR || 'sim'),
+  mensagensDias: Math.max(1, num(process.env.MENSAGENS_DIAS, 30)),
+  mensagensIgnorar: lista(process.env.MENSAGENS_IGNORAR)
 };
 
 /** "5569999990000=Jaison, 5569988887777=Simone" → Map(chave do número → nome). Ignora o nono dígito. */

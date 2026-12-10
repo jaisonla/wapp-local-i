@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { config, validarConfig } from './config.js';
 import { estado, iniciar, novaSessao, codigoPareamento, enviar, listarGrupos, conferirDestino, listarConversas, buscarContato, contagemAgenda } from './whatsapp.js';
 import { tratarMcp } from './mcp.js';
+import * as mensagens from './mensagens.js';
 import { paginaPainel } from './painel.js';
 
 validarConfig();
@@ -52,6 +53,13 @@ app.get('/api/grupos', token, async (req, res) => {
 app.get('/api/conversas', token, (req, res) => res.json({ total: contagemAgenda(), conversas: listarConversas({ tipo: req.query.tipo, limite: Math.min(500, Number(req.query.limite) || 50) }) }));
 app.get('/api/buscar', token, (req, res) => res.json(buscarContato(String(req.query.q || ''), { tipo: req.query.tipo, limite: 10 })));
 app.get('/api/conferir', token, async (req, res) => res.json(await conferirDestino(req.query.para)));
+app.get('/api/mensagens', token, (req, res) => {
+  const q = req.query;
+  try {
+    const r = mensagens.lerMensagens({ conversa: q.conversa, desde: q.desde, ate: q.ate, horas: q.horas ? Number(q.horas) : undefined, busca: q.busca, limite: Math.min(500, Number(q.limite) || 50) });
+    res.json(r);
+  } catch (e) { res.status(400).json({ erro: e.message }); }
+});
 app.post('/api/enviar', token, async (req, res) => {
   const b = req.body || {};
   try {
