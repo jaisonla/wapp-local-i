@@ -130,10 +130,11 @@ Ferramentas disponíveis:
 | `enviar_mensagem` | Envia texto |
 | `enviar_arquivo` | Envia arquivo pequeno (até ~30 KB) em base64 |
 | `enviar_arquivo_url` | Envia arquivo grande a partir de um link (GitHub), até 64 MB |
+| `ler_mensagens` | Lê as mensagens de uma conversa ou grupo, ou de todas, com período e busca (veja a seção 7.1) |
 
 O Claude é instruído a chamar `conferir_destino` antes de cada envio e a mostrar nome e número para você confirmar.
 
-**A URL do conector funciona como senha:** quem tiver ela envia mensagens pelo robô.
+**A URL do conector funciona como senha:** quem tiver ela envia e lê mensagens pelo robô.
 Para trocar: gere um novo valor para `MCP_SEGREDO` no `.env`, rode `pm2 restart whatsapp` e atualize o conector.
 
 ## 7. Conversas, contatos e conferência do destino
@@ -165,6 +166,32 @@ A lista é relida sozinha quando o arquivo muda.
 | Nome que não existe | Não envia. Pede o número. |
 
 Para só permitir envios a quem já está nas conversas, use `EXIGIR_CONVERSA_EXISTENTE=sim` no `.env`.
+
+### 7.1 Ler as mensagens
+
+Com `MENSAGENS_GUARDAR=sim` (o padrão), o robô guarda as mensagens de **todas** as conversas e grupos
+em `dados/mensagens/AAAA-MM-DD.jsonl`, um arquivo por dia, e o Claude lê com `ler_mensagens`:
+
+- **O que fica:** texto, legenda de foto e vídeo, nome de documento, localização, contato, enquete, quem mandou,
+  a mensagem citada, edições, apagadas e reações. Fotos, áudios e documentos **não** são baixados.
+- **Desde quando:** só o que chegar ou for enviado depois de ligar esta versão, mais o pouco que o WhatsApp
+  manda na primeira conexão. Mensagens mais antigas que isso não existem no robô.
+- **Por quanto tempo:** `MENSAGENS_DIAS` (padrão 30). Os arquivos mais velhos são apagados sozinhos.
+- **Conversas que não devem ser guardadas:** `MENSAGENS_IGNORAR=69999990000,Família` (números, ids ou nomes).
+
+Como pedir ao Claude: *"lê as mensagens do grupo Obra PIER de hoje"*, *"o que a Maria mandou desde segunda?"*,
+*"procura nas conversas das últimas 48 h quem falou de andaime"*.
+
+| Parâmetro | O que faz |
+|---|---|
+| `conversa` | Nome, número com DDD ou id. Vazio: todas as conversas (padrão: últimas 24 h) |
+| `desde` / `ate` | `2026-12-10` (dia inteiro) ou `2026-12-10T14:30`, no horário de Porto Velho |
+| `horas` | Só as das últimas N horas |
+| `busca` | Só as que contêm o texto (ignora acentos) |
+| `limite` | Máximo de mensagens, as mais recentes (padrão 50, máximo 500) |
+
+Se o nome servir para mais de uma conversa, nada é lido e voltam os candidatos, como na conferência do destino.
+O `status_whatsapp` mostra desde que dia há mensagens guardadas.
 
 ## 8. Enviar arquivos grandes (PDF, planilhas, fotos)
 
@@ -204,7 +231,8 @@ Invoke-RestMethod https://web.jaison.eng.br/api/enviar -Method Post -Headers $h 
 
 Campos de `/api/enviar`: `para`, `texto`, e para arquivo `arquivo_base64` **ou** `arquivo_url`, `nome_arquivo`, `legenda`, `mimetype`.
 
-Outras rotas: `GET /api/conversas?tipo=grupo&limite=50`, `GET /api/buscar?q=maria`, `GET /api/conferir?para=obra pier`.
+Outras rotas: `GET /api/conversas?tipo=grupo&limite=50`, `GET /api/buscar?q=maria`, `GET /api/conferir?para=obra pier`,
+`GET /api/mensagens?conversa=maria&desde=2026-12-10&limite=50` (mesmos parâmetros de `ler_mensagens`).
 
 ## Ajustes no `.env`
 
@@ -220,6 +248,9 @@ Outras rotas: `GET /api/conversas?tipo=grupo&limite=50`, `GET /api/buscar?q=mari
 | `LIMITE_ARQUIVO_MB` | 64 | Tamanho máximo de arquivo |
 | `EXIGIR_CONVERSA_EXISTENTE` | nao | Se `sim`, só envia para quem já está nas conversas ou no `contatos.csv` |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | vazio | Aviso no Telegram quando o WhatsApp cair |
+| `MENSAGENS_GUARDAR` | sim | Guarda as mensagens de todas as conversas para o Claude ler; `nao` desliga |
+| `MENSAGENS_DIAS` | 30 | Por quantos dias as mensagens ficam guardadas |
+| `MENSAGENS_IGNORAR` | vazio | Conversas que não são guardadas (números, ids ou nomes, separados por vírgula) |
 
 Depois de editar: `pm2 restart whatsapp`.
 
@@ -271,7 +302,7 @@ O `.env`, a sessão e a lista de conversas ficam fora do Git e não são afetado
 
 Este repositório é público: nunca faça commit do `.env`, da pasta `sessao` nem da pasta `dados` (o `.gitignore` já os exclui).
 
-Arquivos que nunca devem ser compartilhados: `.env`, a pasta `sessao` (é o login do WhatsApp) e a pasta `dados` (nomes e números das conversas).
+Arquivos que nunca devem ser compartilhados: `.env`, a pasta `sessao` (é o login do WhatsApp) e a pasta `dados` (nomes e números das conversas e o texto das mensagens).
 
 ---
 
