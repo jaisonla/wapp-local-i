@@ -1,7 +1,7 @@
-# WhatsApp do robô — web.jaison.eng.br
+# WhatsApp do robô
 
 Aplicação Node que mantém um número de WhatsApp conectado (Baileys) no seu computador, publicada em
-`https://web.jaison.eng.br` pelo Cloudflare Tunnel e mantida no ar pelo PM2.
+um endereço seu (ex.: `https://web.seudominio.com.br`) pelo Cloudflare Tunnel e mantida no ar pelo PM2.
 
 | Endereço | Para quê | Proteção |
 |---|---|---|
@@ -85,7 +85,7 @@ pm2 logs whatsapp     # ver o que está acontecendo (Ctrl+C para sair)
 pm2 restart whatsapp  # depois de editar o .env
 ```
 
-## 4. Publicar em web.jaison.eng.br (Cloudflare Tunnel)
+## 4. Publicar no seu domínio (Cloudflare Tunnel)
 
 1. Instale o cloudflared (PowerShell **como administrador**):
    `winget install --id Cloudflare.cloudflared`
@@ -95,10 +95,10 @@ pm2 restart whatsapp  # depois de editar o .env
 3. Nome do túnel: `pc-escritorio`. Escolha **Windows**, copie o comando
    `cloudflared.exe service install <token>` e rode no PowerShell como administrador.
    Isso instala o túnel como serviço do Windows, que sobe sozinho com o computador.
-4. Em **Public Hostname**: Subdomain `web`, Domain `jaison.eng.br`,
+4. Em **Public Hostname**: Subdomain `web`, Domain `seudominio.com.br`,
    Service **HTTP** `localhost:3000`. Salve.
 
-Teste: `https://web.jaison.eng.br` deve responder `ok`.
+Teste: `https://web.seudominio.com.br` deve responder `ok`.
 
 ## 5. Proteger o painel com Cloudflare Access
 
@@ -106,7 +106,7 @@ Teste: `https://web.jaison.eng.br` deve responder `ok`.
 
 (O Access fica no Zero Trust. O plano gratuito cobre até 50 usuários e pode pedir um cartão no cadastro, sem cobrar.)
 
-- Domínio `web.jaison.eng.br`, caminhos `conectar` e `conectar/*`
+- Domínio `web.seudominio.com.br`, caminhos `conectar` e `conectar/*`
 - Política: **Allow** · *Emails* · o seu e-mail
 
 Não proteja `/mcp` nem `/api`: eles já exigem segredo, e o Claude não passaria pela tela de login.
@@ -115,8 +115,8 @@ Não proteja `/mcp` nem `/api`: eles já exigem segredo, e o Claude não passari
 
 Em claude.ai: **Configurações → Conectores → Adicionar conector personalizado**
 
-- Nome: `WhatsApp Jaison`
-- URL: `https://web.jaison.eng.br/mcp/<MCP_SEGREDO>` (a URL mostrada no passo 1)
+- Nome: `WhatsApp`
+- URL: `https://web.seudominio.com.br/mcp/<MCP_SEGREDO>` (a URL mostrada no passo 1)
 
 Ferramentas disponíveis:
 
@@ -149,8 +149,8 @@ Para nomes que o WhatsApp não informa, crie `dados/contatos.csv` (pode editar n
 
 ```
 nome;numero
-João Ferreira (encarregado);69 99111-2222
-Compras Cargill;69 3333-4444
+Fulano de Tal (encarregado);69 99999-0001
+Compras Fornecedor;69 3333-0000
 ```
 
 A lista é relida sozinha quando o arquivo muda.
@@ -162,7 +162,7 @@ A lista é relida sozinha quando o arquivo muda.
 | Número com DDD (10 ou 11 dígitos) | Confere se tem WhatsApp e mostra o nome, se ele estiver nas conversas. Se não estiver, avisa "fora das conversas". |
 | Número incompleto | Não envia. Explica quantos dígitos faltam e sugere conversas com aqueles dígitos. |
 | Nome exato ou palavra que identifica uma só conversa | Envia para ela (ex.: "maria" quando só existe uma Maria). |
-| Nome ambíguo ou com erro de digitação | Não envia. Devolve os candidatos para escolher (ex.: "obra pier" → *Obra PIER – Cargill* ou *Obra PIER – Compras*). |
+| Nome ambíguo ou com erro de digitação | Não envia. Devolve os candidatos para escolher (ex.: "obra centro" → *Obra Centro – Equipe* ou *Obra Centro – Compras*). |
 | Nome que não existe | Não envia. Pede o número. |
 
 Para só permitir envios a quem já está nas conversas, use `EXIGIR_CONVERSA_EXISTENTE=sim` no `.env`.
@@ -179,7 +179,7 @@ em `dados/mensagens/AAAA-MM-DD.jsonl`, um arquivo por dia, e o Claude lê com `l
 - **Por quanto tempo:** `MENSAGENS_DIAS` (padrão 30). Os arquivos mais velhos são apagados sozinhos.
 - **Conversas que não devem ser guardadas:** `MENSAGENS_IGNORAR=69999990000,Família` (números, ids ou nomes).
 
-Como pedir ao Claude: *"lê as mensagens do grupo Obra PIER de hoje"*, *"o que a Maria mandou desde segunda?"*,
+Como pedir ao Claude: *"lê as mensagens do grupo Obra Centro de hoje"*, *"o que a Maria mandou desde segunda?"*,
 *"procura nas conversas das últimas 48 h quem falou de andaime"*.
 
 | Parâmetro | O que faz |
@@ -224,14 +224,14 @@ Também funciona com outros sites, se você liberar em `HOSTS_ARQUIVOS` (separad
 
 ```powershell
 $h = @{ Authorization = "Bearer SEU_API_TOKEN" }
-Invoke-RestMethod https://web.jaison.eng.br/api/status -Headers $h
-Invoke-RestMethod https://web.jaison.eng.br/api/enviar -Method Post -Headers $h `
+Invoke-RestMethod https://web.seudominio.com.br/api/status -Headers $h
+Invoke-RestMethod https://web.seudominio.com.br/api/enviar -Method Post -Headers $h `
   -ContentType "application/json" -Body '{"para":"69999990000","texto":"Teste do robô"}'
 ```
 
 Campos de `/api/enviar`: `para`, `texto`, e para arquivo `arquivo_base64` **ou** `arquivo_url`, `nome_arquivo`, `legenda`, `mimetype`.
 
-Outras rotas: `GET /api/conversas?tipo=grupo&limite=50`, `GET /api/buscar?q=maria`, `GET /api/conferir?para=obra pier`,
+Outras rotas: `GET /api/conversas?tipo=grupo&limite=50`, `GET /api/buscar?q=maria`, `GET /api/conferir?para=obra centro`,
 `GET /api/mensagens?conversa=maria&desde=2026-12-10&limite=50` (mesmos parâmetros de `ler_mensagens`).
 
 ## Ajustes no `.env`
@@ -296,7 +296,7 @@ O `.env`, a sessão e a lista de conversas ficam fora do Git e não são afetado
 - **Painel mostra "Desconectado":** a sessão foi encerrada no celular. Abra `/conectar` e conecte de novo.
 - **"Reconectando" por muito tempo:** veja `pm2 logs whatsapp`. Sem internet ou WhatsApp atualizado
   (nesse caso atualize o Baileys com `npm install baileys@latest` e `pm2 restart whatsapp`).
-- **`web.jaison.eng.br` não abre:** o computador está desligado, suspenso ou o serviço do túnel parou.
+- **`web.seudominio.com.br` não abre:** o computador está desligado, suspenso ou o serviço do túnel parou.
   Em *Opções de energia*, deixe **Suspender: Nunca**.
 - **Envios de cada mensagem ficam em `logs/envios.jsonl`.**
 
