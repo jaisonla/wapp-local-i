@@ -341,3 +341,29 @@ cd ~/wapp-local && git checkout main && pm2 restart whatsapp --update-env
 ```
 
 Acompanhar: `pm2 logs whatsapp --lines 50` (linhas `[gastos]`).
+
+---
+
+## Bateria do celular
+
+O robô roda no Termux de um celular. O app **Bateria do Robô** (código em `app-bateria/` do repositório
+[Wapp_LF](https://github.com/jaisonla/Wapp_LF), APK nas *Releases*) fica no mesmo celular e manda a leitura
+da bateria para `http://127.0.0.1:PORT/bateria`: de hora em hora, quando o carregador é ligado ou tirado e
+quando a bateria fica baixa.
+
+1. No `.env`, preencha `BATERIA_TOKEN` (24 caracteres ou mais) e, se quiser, `BATERIA_NOME`.
+   Para gerar: `node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"`.
+2. Reinicie o robô (`pm2 restart <nome>`).
+3. No app: **Porta** (a do `PORT`), **Chave** (o `BATERIA_TOKEN`), **Notificar** (até 2 números com DDD) e
+   **Avisar abaixo de** (%, padrão 25).
+   Toque em **Testar envio**.
+
+O robô guarda a leitura em `dados/bateria.json`, mostra no `status_whatsapp` e avisa pelo WhatsApp os números do
+campo Notificar quando a bateria fica **abaixo do limite** fora da tomada (campo **Avisar abaixo de** do app, padrão 25%)
+e quando o app fica `BATERIA_SEM_NOTICIA_H` horas sem mandar leitura. Cada aviso vai uma vez e só se repete depois que
+a bateria voltar a carregar ou passar do limite + 5%. Avisos extras, desligados por padrão: carregador tirado
+(`BATERIA_AVISAR_TOMADA=sim`) e temperatura (`BATERIA_TEMP_MAX`, em °C). `BATERIA_ALERTA=nao` desliga todos.
+
+| Endereço | Para quê | Proteção |
+|---|---|---|
+| `POST /bateria` | Leitura da bateria vinda do app | `Authorization: Bearer <BATERIA_TOKEN>` (chave própria, não envia mensagens) |

@@ -37,7 +37,16 @@ export const config = {
   mensagensDias: Math.max(1, num(process.env.MENSAGENS_DIAS, 30)),
   mensagensIgnorar: lista(process.env.MENSAGENS_IGNORAR),
   // Áudios maiores que isto (segundos) não são transcritos pelo transcrever_audio
-  audioMaxSegLeitura: num(process.env.AUDIO_MAX_SEG_LEITURA, 900)
+  audioMaxSegLeitura: num(process.env.AUDIO_MAX_SEG_LEITURA, 900),
+  // Bateria do celular: o app "Bateria do Robô" manda a leitura para POST /bateria
+  bateriaToken: (process.env.BATERIA_TOKEN || '').trim(),
+  bateriaNome: (process.env.BATERIA_NOME || 'Robô Jaison').trim(),
+  bateriaAlerta: !/^(0|false|nao|não)$/i.test(process.env.BATERIA_ALERTA || 'sim'),
+  bateriaAvisar: lista(process.env.BATERIA_AVISAR).map(n => n.replace(/\D/g, '')).filter(Boolean).slice(0, 2),
+  bateriaMin: num(process.env.BATERIA_MIN, 25),            // o app pode mandar outro limite (campo "Avisar abaixo de")
+  bateriaTempMax: num(process.env.BATERIA_TEMP_MAX, 0),      // 0 = sem aviso de temperatura
+  bateriaAvisarTomada: /^(1|true|sim)$/i.test(process.env.BATERIA_AVISAR_TOMADA || 'nao'),
+  bateriaSemNoticiaH: num(process.env.BATERIA_SEM_NOTICIA_H, 2)
 };
 
 /** "5569999990000=Jaison, 5569988887777=Simone" → Map(chave do número → nome). Ignora o nono dígito. */
@@ -57,6 +66,7 @@ export function validarConfig() {
   if (config.apiToken.length < 24) faltando.push('API_TOKEN (mínimo 24 caracteres)');
   if (config.mcpSegredo.length < 24) faltando.push('MCP_SEGREDO (mínimo 24 caracteres)');
   if (config.painelSenha.length < 10) faltando.push('PAINEL_SENHA (mínimo 10 caracteres)');
+  if (config.bateriaToken && config.bateriaToken.length < 24) faltando.push('BATERIA_TOKEN (mínimo 24 caracteres, ou deixe vazio para desligar)');
   if (faltando.length) {
     console.error('\nConfiguração incompleta no arquivo .env:\n - ' + faltando.join('\n - ') +
       '\nRode "npm run configurar" para gerar os segredos automaticamente.\n');

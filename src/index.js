@@ -5,6 +5,7 @@ import { estado, iniciar, novaSessao, codigoPareamento, enviar, listarGrupos, co
 import { tratarMcp } from './mcp.js';
 import * as mensagens from './mensagens.js';
 import { paginaPainel } from './painel.js';
+import * as bateria from './bateria.js';
 
 validarConfig();
 
@@ -72,6 +73,15 @@ app.post('/api/enviar', token, async (req, res) => {
   } catch (e) { res.status(400).json({ enviado: false, erro: e.message, candidatos: e.candidatos || undefined }); }
 });
 
+/* ---------- bateria do celular: o app "Bateria do Robô" manda a leitura (chave própria, só serve para isto) ---------- */
+app.post('/bateria', (req, res) => {
+  if (!config.bateriaToken) return res.status(503).json({ erro: 'BATERIA_TOKEN não configurado no .env do robô.' });
+  const h = req.headers.authorization || '';
+  if (!(h.startsWith('Bearer ') && igual(h.slice(7), config.bateriaToken))) return res.status(401).json({ erro: 'Chave inválida ou ausente.' });
+  bateria.receber(req.body).then(r => res.json(r)).catch(e => res.status(400).json({ erro: e.message }));
+});
+app.get('/bateria', (req, res) => res.status(405).set('Allow', 'POST').json({ erro: 'Use POST.' }));
+
 /* ---------- conector MCP: segredo na URL ---------- */
 app.post('/mcp/:segredo', (req, res, next) => igual(req.params.segredo, config.mcpSegredo) ? tratarMcp(req, res) : res.status(404).end());
 app.all('/mcp/:segredo', (req, res) => res.status(405).set('Allow', 'POST').end());
@@ -82,6 +92,7 @@ app.use((err, req, res, next) => { console.error(err); res.status(err.status || 
 
 app.listen(config.porta, '127.0.0.1', () => {
   console.log(`[servidor] ouvindo em http://127.0.0.1:${config.porta}`);
+  bateria.iniciar({ enviar, estado });
   iniciar().catch(e => console.error('[whatsapp] falha ao iniciar:', e));
 });
 
