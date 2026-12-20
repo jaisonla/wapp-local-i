@@ -16,6 +16,7 @@ import { config } from './config.js';
 import * as agenda from './agenda.js';
 import { foiEnviadaPeloScript } from './enviadas.js';
 import { transcrever, transcricaoGastos } from './gastos.js';
+import * as cota from './cotaGroq.js';
 
 const FUSO = 'America/Porto_Velho';
 const OFFSET = '-04:00';                          // Porto Velho não tem horário de verão
@@ -182,7 +183,7 @@ function montar(m, sock) {
 }
 
 /** Grava um lote de mensagens do Baileys (messages.upsert ou sincronização inicial). Devolve quantas entraram. */
-export function registrarLote(messages = [], sock) {
+export function registrarLote(messages = [], sock, gravadas = null) {
   const porDia = new Map();
   for (const m of messages) {
     try {
@@ -191,6 +192,7 @@ export function registrarLote(messages = [], sock) {
       const dia = diaLocal(reg.ts * 1000);
       if (!porDia.has(dia)) porDia.set(dia, []);
       porDia.get(dia).push(JSON.stringify(reg));
+      if (gravadas) gravadas.push(reg);
     } catch (e) { console.error('[mensagens] mensagem ignorada:', e.message); }
   }
   let n = 0;
@@ -351,10 +353,11 @@ async function transcreverUm(id, r, feita) {
   if (r.duracaoSeg && r.duracaoSeg > config.audioMaxSegLeitura) return { ...base, erro: `Áudio com ${r.duracaoSeg} s, acima do limite de ${config.audioMaxSegLeitura} s (AUDIO_MAX_SEG_LEITURA).` };
   if (!config.groqKey) return { ...base, erro: 'GROQ_API_KEY não está configurada no .env do robô.' };
   if (!sockAtual) return { ...base, erro: 'O WhatsApp do robô ainda não conectou. Tente de novo em instantes.' };
+  try { cota.verificar(cota.segCobrados(r.duracaoSeg)); } catch (e) { return { ...base, erro: e.message }; }
   try {
     const msg = mensagemDoAudio(id, r.midia);
     const buffer = await downloadMediaMessage(msg, 'buffer', {}, { reuploadRequest: sockAtual.updateMediaMessage, logger: console });
-    const texto = await transcrever(buffer, r.midia.mimetype, 'Conversa de WhatsApp em português do Brasil.');
+    const texto = await transcrever(buffer, r.midia.mimetype, 'Conversa de WhatsApp em português do Brasil.', { seg: r.duracaoSeg });
     if (!texto) return { ...base, erro: 'A transcrição voltou vazia (áudio sem fala?).' };
     const linha = { id: 'transcricao:' + id, alvo: id, chat: r.chat, ts: Math.round(Date.now() / 1000), tipo: 'transcricao', texto: corta(texto) };
     fs.appendFileSync(arquivoDoDia(diaLocal(Date.now())), JSON.stringify(linha) + '\n');
@@ -369,7 +372,7 @@ async function transcreverUm(id, r, feita) {
  * Transcreve áudios pelo id (os ids que ler_mensagens devolve), um por vez, pela Groq.
  * Guarda o texto para que ler_mensagens já traga a transcrição nas próximas leituras.
  */
-export function transcreverAudios({ ids, conversa } = {}) {
+export function transcreverAudios({ ids, conversa, confirmar = false } = {}) {
   if (!ativo()) return Promise.resolve({ erro: 'O registro de mensagens está desligado (MENSAGENS_GUARDAR=nao no .env).' });
   ids = [...new Set((ids || []).map(String).map(s => s.trim()).filter(Boolean))];
   if (!ids.length) return Promise.resolve({ erro: 'Informe os ids dos áudios (campo id do ler_mensagens).' });
@@ -381,15 +384,159 @@ export function transcreverAudios({ ids, conversa } = {}) {
   }
   const tarefa = filaTranscricao.then(async () => {
     const { achados, feitas } = acharAudios(ids, idsAlvo);
+    // Custo previsto na Groq (só os que ainda não foram transcritos). Acima de GROQ_CONFIRMAR_MIN, pede confirmação.
+    const vaoParaGroq = ids.map(id => achados.get(id)).filter(r => r && r.tipo === 'audio' && r.midia && !feitas.has(r.id) && !r.apagada);
+    const previstoSeg = vaoParaGroq.reduce((s, r) => s + cota.segCobrados(r.duracaoSeg), 0);
+    const uso = cota.usoHoje();
+    if (!confirmar && config.groqConfirmarMin && previstoSeg > config.groqConfirmarMin * 60) {
+      return {
+        precisaConfirmar: true,
+        minutosPrevistos: Math.round(previstoSeg / 6) / 10,
+        groqHoje: uso,
+        aviso: `Estes ${vaoParaGroq.length} áudios somam uns ${Math.round(previstoSeg / 6) / 10} min na Groq (acima de ${config.groqConfirmarMin} min). ` +
+          'Confirme com o usuário e chame de novo com confirmar=true, ou escolha menos áudios.',
+        audios: vaoParaGroq.map(r => ({ id: r.id, quando: horaLocal(r.ts * 1000), autor: r.autor, duracaoSeg: r.duracaoSeg }))
+      };
+    }
     const audios = [];
     for (const id of ids) {
       const r = achados.get(id);
       audios.push(r ? await transcreverUm(id, r, feitas.get(id)) : { id, erro: 'Mensagem não encontrada nas mensagens guardadas' + (conversa ? ' desta conversa.' : '.') });
     }
-    return { audios };
+    return { audios, groqHoje: cota.usoHoje() };
   });
   filaTranscricao = tarefa.catch(() => {});
   return tarefa;
+}
+
+/* ---------- carregar histórico antigo do celular (sob demanda) ---------- */
+// Pede ao celular principal mensagens anteriores à mais antiga guardada de uma conversa (fetchMessageHistory do Baileys).
+// A resposta chega pelo evento messaging-history.set; aqui só esperamos por ela. Áudios vêm só marcados:
+// nada é mandado para a Groq (para transcrever, use transcrever_audio com os ids escolhidos).
+const esperas = new Set();
+let carregando = false;
+const POR_PEDIDO = 50, MAX_TOTAL = 200, ESPERA_MS = 30000;
+
+function avisarEsperas(messages, novas) {
+  if (!esperas.size) return;
+  for (const w of esperas) {
+    const brutas = messages.filter(m => { const j = m.key?.remoteJid; return j && (w.ids.has(j) || w.ids.has(idConversa(j))); });
+    if (!brutas.length) continue;
+    w.brutas.push(...brutas);
+    w.novas.push(...novas.filter(r => w.ids.has(r.chat) || w.ids.has(idConversa(r.chat))));
+    clearTimeout(w.timer);
+    w.timer = setTimeout(w.fim, 2500);          // o celular pode mandar em mais de um pedaço
+  }
+}
+
+function esperarResposta(ids) {
+  return new Promise(resolve => {
+    const w = { ids, brutas: [], novas: [] };
+    w.fim = () => { esperas.delete(w); clearTimeout(w.timer); clearTimeout(w.limite); resolve(w); };
+    w.limite = setTimeout(w.fim, ESPERA_MS);
+    esperas.add(w);
+  });
+}
+
+/** Mensagem mais antiga guardada da conversa (precisa de uma para pedir as anteriores). */
+function maisAntigaGuardada(ids) {
+  for (const dia of diasGuardados()) {
+    let linhas = [];
+    try { linhas = fs.readFileSync(arquivoDoDia(dia), 'utf8').split('\n'); } catch { continue; }
+    let menor = null;
+    for (const l of linhas) {
+      if (!l) continue;
+      let r; try { r = JSON.parse(l); } catch { continue; }
+      if (r.alvo || !r.id || !r.ts || (!ids.has(r.chat) && !ids.has(idConversa(r.chat)))) continue;
+      for (const id of [r.id]) marcarVisto(idConversa(r.chat) + '|' + id);
+      if (!menor || r.ts < menor.ts) menor = r;
+    }
+    if (menor) {
+      // marca como vistas as dos dias seguintes também, para não gravar repetido
+      for (const d of diasGuardados().filter(x => x > dia)) {
+        try {
+          for (const l of fs.readFileSync(arquivoDoDia(d), 'utf8').split('\n')) {
+            if (!l) continue;
+            try { const r = JSON.parse(l); if (!r.alvo && r.id && (ids.has(r.chat) || ids.has(idConversa(r.chat)))) marcarVisto(idConversa(r.chat) + '|' + r.id); } catch {}
+          }
+        } catch {}
+      }
+      return menor;
+    }
+  }
+  return null;
+}
+
+export async function carregarHistorico({ conversa, quantidade = 50 } = {}) {
+  if (!ativo()) return { erro: 'O registro de mensagens está desligado (MENSAGENS_GUARDAR=nao no .env).' };
+  if (!sockAtual?.user || typeof sockAtual.fetchMessageHistory !== 'function') return { erro: 'O WhatsApp do robô não está conectado.' };
+  if (carregando) return { erro: 'Já existe um carregamento em andamento. Espere terminar.' };
+  const c = resolverConversa(conversa);
+  if (!c.resolvido) return c;
+  const alvo = c.conversa;
+  const ids = new Set([alvo.id, agenda.porId(alvo.id)?.lid].filter(Boolean));
+  quantidade = Math.max(1, Math.min(MAX_TOTAL, Math.round(Number(quantidade) || 50)));
+
+  const inicio = maisAntigaGuardada(ids);
+  if (!inicio) return { erro: `Não há nenhuma mensagem guardada de "${alvo.nome || alvo.id}". O WhatsApp só entrega o histórico anterior a uma mensagem conhecida: espere chegar (ou mande) uma mensagem nessa conversa e tente de novo.` };
+
+  carregando = true;
+  const novas = [];
+  let ref = { key: { remoteJid: inicio.chat, fromMe: !!inicio.deMim, id: inicio.id }, ts: inicio.ts };
+  let pedidos = 0, recebidas = 0, antigasDemais = 0, motivoFim = 'quantidade pedida atingida';
+  const corte = Date.now() / 1000 - config.mensagensDias * 86400;
+  try {
+    while (novas.length < quantidade) {
+      const n = Math.min(POR_PEDIDO, quantidade - novas.length);
+      const espera = esperarResposta(ids);
+      pedidos++;
+      await sockAtual.fetchMessageHistory(n, ref.key, ref.ts * 1000);
+      const w = await espera;
+      if (!w.brutas.length) { motivoFim = pedidos === 1 ? 'o celular principal não respondeu (precisa estar ligado e com internet)' : 'o celular parou de responder'; break; }
+      recebidas += w.brutas.length;
+      novas.push(...w.novas);
+      let menor = null;
+      for (const m of w.brutas) {
+        const ts = segundos(m.messageTimestamp);
+        if (ts && ts < corte) antigasDemais++;
+        if (ts && m.key?.id && (!menor || ts < menor.ts)) menor = { key: { remoteJid: m.key.remoteJid, fromMe: !!m.key.fromMe, id: m.key.id }, ts };
+      }
+      if (!menor || menor.ts >= ref.ts) { motivoFim = 'chegou ao início da conversa'; break; }
+      if (w.brutas.length < n) { motivoFim = 'chegou ao início da conversa (ou ao que o celular guarda)'; break; }
+      if (menor.ts < corte) { motivoFim = `chegou ao limite de ${config.mensagensDias} dias que o robô guarda (MENSAGENS_DIAS)`; break; }
+      ref = menor;
+      await new Promise(r => setTimeout(r, 3000));
+    }
+  } catch (e) {
+    motivoFim = 'erro ao pedir ao WhatsApp: ' + (e.message || e);
+  } finally { carregando = false; }
+
+  return { conversa: alvo, ...resumoCarregadas(novas), pedidos, recebidasDoCelular: recebidas,
+    ...(antigasDemais ? { naoGuardadas: `${antigasDemais} com mais de ${config.mensagensDias} dias (MENSAGENS_DIAS) não foram guardadas` } : {}),
+    fim: motivoFim,
+    proximo: novas.length ? 'Leia com ler_mensagens (conversa e desde). Áudios não foram transcritos: escolha os ids e use transcrever_audio (gasta a cota da Groq).' : undefined };
+}
+
+function resumoCarregadas(novas) {
+  const base = novas.filter(r => !r.alvo);
+  if (!base.length) return { guardadas: 0 };
+  const ts = base.map(r => r.ts).sort((a, b) => a - b);
+  const porTipo = {};
+  for (const r of base) porTipo[r.tipo] = (porTipo[r.tipo] || 0) + 1;
+  const audios = base.filter(r => r.tipo === 'audio').sort((a, b) => a.ts - b.ts);
+  const seg = audios.reduce((s, r) => s + (r.duracaoSeg || 0), 0);
+  return {
+    guardadas: base.length,
+    periodo: { de: horaLocal(ts[0] * 1000), ate: horaLocal(ts[ts.length - 1] * 1000) },
+    porTipo,
+    ...(audios.length ? { audios: {
+      quantidade: audios.length,
+      minutosTotal: Math.round(seg / 6) / 10,
+      maiorSeg: Math.max(...audios.map(r => r.duracaoSeg || 0)),
+      transcritos: 0,
+      lista: audios.slice(0, 40).map(r => ({ id: r.id, quando: horaLocal(r.ts * 1000), autor: r.autor, duracaoSeg: r.duracaoSeg }))
+    } } : {})
+  };
 }
 
 export const contagem = () => ({ ativo: ativo(), dias: diasGuardados().length, desde: diasGuardados()[0] || null });
@@ -400,7 +547,9 @@ export function ouvir(sock) {
   sockAtual = sock;
   sock.ev.on('messages.upsert', ({ messages = [] }) => registrarLote(messages, sock));
   sock.ev.on('messaging-history.set', ({ messages = [] }) => {
-    const n = registrarLote(messages, sock);
+    const gravadas = [];
+    const n = registrarLote(messages, sock, gravadas);
+    avisarEsperas(messages, gravadas);
     if (n) console.log(`[mensagens] sincronização: ${n} mensagens antigas guardadas`);
   });
 }

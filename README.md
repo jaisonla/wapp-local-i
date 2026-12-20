@@ -367,3 +367,20 @@ a bateria voltar a carregar ou passar do limite + 5%. Avisos extras, desligados 
 | Endereço | Para quê | Proteção |
 |---|---|---|
 | `POST /bateria` | Leitura da bateria vinda do app | `Authorization: Bearer <BATERIA_TOKEN>` (chave própria, não envia mensagens) |
+
+---
+
+## Mensagens antigas e cota da Groq
+
+**`carregar_mensagens`** pede ao celular principal do número as mensagens **anteriores** à mais antiga guardada de uma
+conversa (até 200 por vez, em pedidos de 50) e grava no registro, para o `ler_mensagens` encontrar. O celular principal
+precisa estar ligado e com internet, e precisa existir ao menos uma mensagem guardada da conversa. Mensagens mais
+antigas que `MENSAGENS_DIAS` não são guardadas. Áudios carregados **não são transcritos**: volta um resumo
+(quantidade, minutos, ids) para escolher quais transcrever.
+
+**Cota da Groq.** Toda transcrição (automática do grupo e `transcrever_audio`) conta em `dados/groq-uso.json`:
+
+- `GROQ_MINUTOS_DIA` (padrão 60): passou disso no dia, o robô para de mandar áudio para a Groq até o dia seguinte. `0` = sem limite.
+- `GROQ_CONFIRMAR_MIN` (padrão 10): um `transcrever_audio` que some mais que isso volta `precisaConfirmar` e só segue com `confirmar=true`.
+- Áudio já transcrito nunca vai de novo. A Groq cobra no mínimo 10 s por áudio, e é assim que o robô conta.
+- O `status_whatsapp` mostra os minutos usados hoje (`groqHoje`).

@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { downloadMediaMessage, normalizeMessageContent, getContentType } from 'baileys';
 import { config } from './config.js';
+import * as cota from './cotaGroq.js';
 import * as agenda from './agenda.js';
 import { foiEnviadaPeloScript } from './enviadas.js';
 
@@ -133,8 +134,10 @@ function extrair(m) {
 /* ---------- transcrição ---------- */
 const espera = ms => new Promise(r => setTimeout(r, ms));
 
-export async function transcrever(buffer, mimetype, prompt = 'Gastos da casa em reais: mercado, gasolina, farmácia, pix, cartão de crédito, débito, boleto.') {
+export async function transcrever(buffer, mimetype, prompt = 'Gastos da casa em reais: mercado, gasolina, farmácia, pix, cartão de crédito, débito, boleto.', { seg } = {}) {
   if (!config.groqKey) throw new Error('GROQ_API_KEY não configurada');
+  const cobrado = cota.segCobrados(seg, buffer?.length);
+  cota.verificar(cobrado);                       // limite diário (GROQ_MINUTOS_DIA)
   let ultimoErro;
   for (const atraso of [0, 2000, 6000]) {
     if (atraso) await espera(atraso);
@@ -147,7 +150,7 @@ export async function transcrever(buffer, mimetype, prompt = 'Gastos da casa em 
       fd.append('response_format', 'json');
       if (prompt) fd.append('prompt', prompt);
       const r = await fetch(URL_GROQ, { method: 'POST', headers: { Authorization: `Bearer ${config.groqKey}` }, body: fd, signal: AbortSignal.timeout(30000) });
-      if (r.ok) return String((await r.json()).text || '').trim();
+      if (r.ok) { cota.registrar(cobrado); return String((await r.json()).text || '').trim(); }
       const corpo = (await r.text()).slice(0, 200);
       ultimoErro = new Error(`Groq ${r.status}: ${corpo}`);
       if (r.status < 500 && r.status !== 429) break;   // erro de chave ou de pedido: não adianta repetir
@@ -168,7 +171,7 @@ function processarAudio(m, sock, reg, enviar) {
         erro = `áudio com ${reg.duracaoSeg} s, acima do limite de ${config.audioMaxSeg} s`;
       } else {
         const buffer = await downloadMediaMessage(m, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage });
-        transcricao = await transcrever(buffer, reg.mimetype);
+        transcricao = await transcrever(buffer, reg.mimetype, undefined, { seg: reg.duracaoSeg });
         if (!transcricao) erro = 'transcrição vazia';
       }
     } catch (e) { erro = e.message || String(e); }

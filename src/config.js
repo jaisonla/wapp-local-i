@@ -38,6 +38,9 @@ export const config = {
   mensagensIgnorar: lista(process.env.MENSAGENS_IGNORAR),
   // Áudios maiores que isto (segundos) não são transcritos pelo transcrever_audio
   audioMaxSegLeitura: num(process.env.AUDIO_MAX_SEG_LEITURA, 900),
+  // Cota da Groq: minutos de áudio por dia (0 = sem limite) e acima de quantos minutos um pedido precisa de confirmação
+  groqMinutosDia: num(process.env.GROQ_MINUTOS_DIA, 60),
+  groqConfirmarMin: num(process.env.GROQ_CONFIRMAR_MIN, 10),
   // Bateria do celular: o app "Bateria do Robô" manda a leitura para POST /bateria
   bateriaToken: (process.env.BATERIA_TOKEN || '').trim(),
   bateriaNome: (process.env.BATERIA_NOME || 'Robô Jaison').trim(),
